@@ -1,70 +1,600 @@
-# HACKATHON AI - ĐỀ 005: RIKKEI DIGITAL BANK SECURITY & ARCHITECTURE
+# HACKATHON AI – ĐỀ 005  
+## RIKKEI DIGITAL BANK: REFACTORING, SPRING SECURITY VÀ THIẾT KẾ HỆ THỐNG
 
-Dự án Ngân hàng số Rikkei Digital Bank - Phân hệ Bảo mật Spring Security và Thiết kế Kiến trúc Hệ thống.
+Dự án thực hiện ba nhóm nhiệm vụ của Hackathon AI Đề 005:
+
+1. Tái cấu trúc module chuyển khoản theo SOLID và Strategy Pattern.
+2. Điều tra lỗi Spring Security trả HTTP 500 thay vì HTTP 403 và chuẩn hóa JSON 401/403.
+3. Đề xuất Tech Stack, phân tích Entity và thiết kế ERD cho Rikkei Digital Bank.
 
 ---
 
 ## 1. THÔNG TIN THÍ SINH
-* **Họ và tên:** Nguyễn Lê Vũ
-* **Mã sinh viên:** N24DTCN094
-* **Mã đề:** DE_005
-* **Java Version:** 21
-* **Build Tool:** Gradle Groovy
-* **Hệ điều hành:** Windows
+
+| Nội dung | Thông tin |
+|---|---|
+| Họ và tên | **Nguyễn Lê Vũ** |
+| Mã sinh viên | **N24DTCN094** |
+| Mã đề | **005** |
+| Tên repository | `N24DTCN094_NguyenLeVu_Hackathon_AI_DE_005` |
+| Java | **21** |
+| Spring Boot | **4.1.0** |
+| Build Tool | **Gradle Groovy + Gradle Wrapper** |
+| Hệ điều hành phát triển | **Windows** |
 
 ---
 
-## 2. KẾT QUẢ CHẠY TEST (TESTING METRICS)
+## 2. TỔNG QUAN BÀI TOÁN
 
-Hệ thống đã viết đầy đủ các unit test và integration test. Kết quả thực thi lệnh kiểm tra:
-```bash
+### 2.1. Phần 1 – Tái cấu trúc hệ thống chuyển khoản
+
+`TransferService` ban đầu vừa kiểm tra số dư, lựa chọn công thức phí bằng chuỗi `if-else`, cập nhật hai tài khoản, gửi OTP và đồng bộ Core Banking. Thiết kế này làm một class đảm nhận quá nhiều trách nhiệm, khó kiểm thử và khó mở rộng khi xuất hiện loại chuyển khoản mới.
+
+### 2.2. Phần 2 – Debugging Spring Security
+
+`JwtAuthenticationFilter` ban đầu tự kiểm tra quyền truy cập `/api/admin/**` và ném `AccessDeniedException`. Ngoại lệ phát sinh tại custom filter trước tầng xử lý phân quyền chuẩn, khiến hệ thống có thể trả HTTP 500 thay vì HTTP 403 JSON.
+
+### 2.3. Phần 3 – Phân tích và thiết kế hệ thống
+
+Rikkei Digital Bank cần quản lý nhiều nhóm người dùng, tài khoản, KYC, chuyển khoản, tiết kiệm, hạn mức, phí giao dịch, thiết bị đăng nhập và phát hiện gian lận thời gian thực. Thiết kế phải cân bằng giữa strong consistency cho dữ liệu tài chính và khả năng mở rộng cho các tác vụ bất đồng bộ.
+
+---
+
+## 3. MỤC TIÊU KỸ THUẬT
+
+- Áp dụng **Single Responsibility Principle** để tách kiểm tra dữ liệu, tính phí, OTP và Core Banking.
+- Áp dụng **Open/Closed Principle** và **Strategy Pattern** để mở rộng thuật toán phí mà không sửa `TransferService`.
+- Dùng `BigDecimal` thay cho `double` đối với dữ liệu tiền tệ.
+- Sử dụng `TransferType` enum thay cho chuỗi tự do.
+- Phân biệt đúng **Authentication** và **Authorization** trong Spring Security.
+- Trả lỗi bảo mật thống nhất bằng `CustomAuthenticationEntryPoint`, `CustomAccessDeniedHandler` và `ErrorResponse`.
+- Đề xuất kiến trúc thực tế, ưu tiên **Modular Monolith cho MVP**, có lộ trình chuyển sang event-driven/microservices khi tải tăng.
+- Thiết kế Entity và ERD bảo đảm các ràng buộc PK, FK, unique, audit và bảo vệ dữ liệu nhạy cảm.
+- Viết unit test và integration test để xác minh nghiệp vụ và mã phản hồi HTTP.
+
+---
+
+# 4. PHẦN 1 – TÁI CẤU TRÚC HỆ THỐNG CHUYỂN KHOẢN
+
+## 4.1. Các vấn đề của code ban đầu
+
+| Vấn đề | Ảnh hưởng |
+|---|---|
+| Nhiều `if-else` theo `transferType` | Mỗi loại phí mới đều phải sửa `TransferService`, vi phạm OCP |
+| Dùng `String` cho loại chuyển khoản | Dễ sai chính tả, không được kiểm tra tại compile time |
+| Dùng `double` cho tiền | Có nguy cơ sai số dấu phẩy động |
+| Chỉ kiểm tra `amount` | Có thể đủ tiền chuyển nhưng không đủ `amount + fee` |
+| Gửi OTP và đồng bộ Core Banking trong cùng class | Vi phạm SRP, khó mock và kiểm thử |
+| Dùng `RuntimeException` chung | Không thể hiện rõ nguyên nhân nghiệp vụ |
+| Không kiểm tra null, số tiền âm/0, tài khoản trùng | Dễ tạo giao dịch không hợp lệ |
+
+## 4.2. Kiến trúc sau khi tái cấu trúc
+
+Các thành phần chính:
+
+| Thành phần | Trách nhiệm |
+|---|---|
+| [`TransferService`](src/main/java/com/rikkei/hackathon/refactoring/service/TransferService.java) | Điều phối toàn bộ use case chuyển khoản |
+| [`TransferValidator`](src/main/java/com/rikkei/hackathon/refactoring/service/TransferValidator.java) | Kiểm tra tài khoản, số tiền, loại giao dịch và số dư |
+| [`FeeStrategy`](src/main/java/com/rikkei/hackathon/refactoring/strategy/FeeStrategy.java) | Hợp đồng chung cho thuật toán tính phí |
+| [`InternalFeeStrategy`](src/main/java/com/rikkei/hackathon/refactoring/strategy/InternalFeeStrategy.java) | Tính phí chuyển khoản nội bộ |
+| [`Napas247FeeStrategy`](src/main/java/com/rikkei/hackathon/refactoring/strategy/Napas247FeeStrategy.java) | Tính phí NAPAS 247 theo ngưỡng |
+| [`SwiftFeeStrategy`](src/main/java/com/rikkei/hackathon/refactoring/strategy/SwiftFeeStrategy.java) | Tính phí SWIFT theo tỷ lệ và phí cố định |
+| [`FeeStrategyFactory`](src/main/java/com/rikkei/hackathon/refactoring/factory/FeeStrategyFactory.java) | Lập chỉ mục strategy bằng `EnumMap<TransferType, FeeStrategy>` |
+| [`OtpService`](src/main/java/com/rikkei/hackathon/refactoring/service/OtpService.java) | Abstraction xác thực OTP |
+| [`CoreBankingService`](src/main/java/com/rikkei/hackathon/refactoring/service/CoreBankingService.java) | Abstraction đồng bộ giao dịch với Core Banking |
+| Các custom exception | Biểu diễn rõ lỗi số dư, tài khoản, số tiền, OTP và loại giao dịch |
+
+### Sơ đồ thành phần
+
+```mermaid
+graph LR
+    TS[TransferService] --> TV[TransferValidator]
+    TS --> FF[FeeStrategyFactory]
+    FF --> I[InternalFeeStrategy]
+    FF --> N[Napas247FeeStrategy]
+    FF --> S[SwiftFeeStrategy]
+    TS --> OTP[OtpService]
+    TS --> CORE[CoreBankingService]
+```
+
+## 4.3. Strategy Pattern tính phí
+
+Công thức phí được triển khai đúng theo đề:
+
+| Loại chuyển khoản | Công thức |
+|---|---|
+| `INTERNAL` | `0 VND` |
+| `NAPAS_247`, số tiền `< 2.000.000` | `2.000 VND` |
+| `NAPAS_247`, số tiền `>= 2.000.000` | `5.000 VND` |
+| `SWIFT` | `amount × 5% + 50.000 VND` |
+
+Interface chung:
+
+```java
+public interface FeeStrategy {
+    TransferType getSupportedType();
+    BigDecimal calculateFee(BigDecimal amount);
+}
+```
+
+`FeeStrategyFactory` nhận danh sách strategy qua constructor, phát hiện strategy trùng loại và trả đúng implementation theo `TransferType`. `TransferService` không chứa `if-else` lựa chọn công thức phí.
+
+## 4.4. Luồng xử lý chuyển khoản
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant TransferService
+    participant Validator as TransferValidator
+    participant Factory as FeeStrategyFactory
+    participant OTP as OtpService
+    participant Core as CoreBankingService
+
+    Client->>TransferService: processTransfer(...)
+    TransferService->>Validator: validateRequest(...)
+    TransferService->>Factory: getStrategy(transferType)
+    Factory-->>TransferService: FeeStrategy
+    TransferService->>TransferService: fee = calculateFee(amount)
+    TransferService->>Validator: validateSufficientBalance(amount + fee)
+    TransferService->>OTP: verifyOtp(otp)
+    TransferService->>TransferService: debit source / credit destination
+    TransferService->>Core: synchronize(transaction)
+    Core-->>TransferService: completed
+    TransferService-->>Client: Transaction SUCCESS
+```
+
+Thứ tự này bảo đảm OTP được xác thực và số dư đủ cả tiền chuyển lẫn phí trước khi thay đổi số dư.
+
+## 4.5. Khả năng mở rộng
+
+Để thêm loại chuyển khoản mới:
+
+1. Bổ sung giá trị vào `TransferType`.
+2. Tạo class mới implement `FeeStrategy`.
+3. Đánh dấu class là Spring component nếu dùng dependency injection.
+4. Không sửa logic điều phối trong `TransferService` và không thêm nhánh `if-else` vào factory.
+
+## 4.6. Ngoại lệ nghiệp vụ
+
+- `InsufficientBalanceException`
+- `InvalidAccountException`
+- `InvalidOtpException`
+- `InvalidTransferAmountException`
+- `UnsupportedTransferTypeException`
+
+Các exception riêng giúp test rõ ràng hơn và cho phép tầng API ánh xạ sang mã lỗi phù hợp trong giai đoạn phát triển tiếp theo.
+
+## 4.7. Kiểm thử Phần 1
+
+Các nhóm test liên quan:
+
+- `FeeStrategyFactoryTest`: 7 test.
+- `TransferServiceTest`: 8 test.
+- `TransferValidatorTest`: 11 test.
+- `InternalFeeStrategyTest`: 4 test.
+- `Napas247FeeStrategyTest`: 5 test.
+- `SwiftFeeStrategyTest`: 5 test.
+
+Tổng cộng Phần 1 có **40 test** kiểm tra công thức phí, dữ liệu biên, validation, lựa chọn strategy, OTP và Core Banking.
+
+## 4.8. Phân tích lỗi/điểm chưa tối ưu của AI và cách khắc phục
+
+Trong vòng lặp phân tích đầu tiên, các rủi ro quan trọng được phát hiện gồm:
+
+- Kiểm tra số dư chỉ dựa trên `amount` thay vì `amount + fee`.
+- Có thể tiếp tục sử dụng `double`, không phù hợp cho tiền tệ.
+- Dùng `String` để lựa chọn loại giao dịch.
+- Trộn OTP và Core Banking trong service cốt lõi.
+
+Prompt review tiếp theo yêu cầu AI kiểm tra lại công thức, validation và dependency. Kết quả được chỉnh thành `BigDecimal`, `TransferType`, `totalDebit = amount.add(fee)`, constructor injection và các interface riêng cho hệ thống ngoài.
+
+Một điểm cần phân biệt rõ: code hiện tại **xác thực OTP** trong `processTransfer()` thay vì gửi OTP. Cách hiểu nghiệp vụ là OTP đã được gửi ở bước khởi tạo yêu cầu; phương thức này chỉ hoàn tất giao dịch sau khi người dùng nhập OTP. Ở hệ thống production nên tách rõ `OtpSender` và `OtpVerifier` hoặc hai use case riêng.
+
+## 4.9. Giới hạn hiện tại của bản demo
+
+Bản demo thao tác trên object `Account` trong bộ nhớ và gọi `CoreBankingService` sau khi thay đổi số dư. Khi triển khai thực tế cần:
+
+- Lưu cập nhật số dư và bản ghi giao dịch trong một database transaction.
+- Dùng optimistic/pessimistic locking để tránh hai giao dịch đồng thời làm âm số dư.
+- Dùng Outbox Pattern, idempotency key, retry và Dead Letter Queue cho đồng bộ Core Banking.
+- Chuyển trạng thái giao dịch qua `PENDING`, `SUCCESS`, `FAILED` thay vì coi mọi bước đều thành công tức thời.
+
+---
+
+# 5. PHẦN 2 – DEBUGGING VÀ XỬ LÝ LỖI SPRING SECURITY
+
+## 5.1. Hiện tượng ban đầu
+
+Người dùng có token hợp lệ nhưng không có `ROLE_ADMIN` truy cập `/api/admin/**`. Hệ thống mong đợi:
+
+```http
+HTTP/1.1 403 Forbidden
+Content-Type: application/json
+```
+
+Nhưng custom JWT filter tự ném `AccessDeniedException`, khiến ngoại lệ không được chuyển thành JSON 403 theo cơ chế chuẩn và có thể trở thành HTTP 500.
+
+## 5.2. Root Cause
+
+`JwtAuthenticationFilter` được chèn trước `UsernamePasswordAuthenticationFilter`. Nếu filter này tự kiểm tra URL/role và ném `AccessDeniedException` trước `ExceptionTranslationFilter`, exception không nằm trong vùng xử lý của `ExceptionTranslationFilter`. Nó lan ra servlet container như một lỗi chưa được xử lý.
+
+`@ControllerAdvice` cũng không phải giải pháp phù hợp vì lỗi phát sinh trong servlet filter chain trước `DispatcherServlet` và controller.
+
+## 5.3. Giải pháp đã triển khai
+
+- [`JwtAuthenticationFilter`](src/main/java/com/rikkei/hackathon/security/filter/JwtAuthenticationFilter.java) chỉ đọc Bearer token, parse claims, chuẩn hóa roles và nạp `Authentication` vào `SecurityContextHolder`.
+- [`SecurityConfig`](src/main/java/com/rikkei/hackathon/security/config/SecurityConfig.java) quản lý phân quyền tập trung:
+  - `/api/public/**` → `permitAll()`
+  - `/api/user/**` → `USER` hoặc `ADMIN`
+  - `/api/admin/**` → `ADMIN`
+  - endpoint còn lại → `authenticated()`
+- [`CustomAuthenticationEntryPoint`](src/main/java/com/rikkei/hackathon/security/handler/CustomAuthenticationEntryPoint.java) trả lỗi 401.
+- [`CustomAccessDeniedHandler`](src/main/java/com/rikkei/hackathon/security/handler/CustomAccessDeniedHandler.java) trả lỗi 403.
+- [`ErrorResponse`](src/main/java/com/rikkei/hackathon/security/dto/ErrorResponse.java) thống nhất cấu trúc JSON.
+- [`JwtService`](src/main/java/com/rikkei/hackathon/security/service/JwtService.java) sử dụng JJWT 0.13.0 và secret đọc từ cấu hình.
+
+```mermaid
+graph TD
+    R[Request] --> J[JwtAuthenticationFilter]
+    J -->|Token hợp lệ| C[SecurityContext]
+    J -->|Token lỗi| E401[CustomAuthenticationEntryPoint - 401]
+    C --> ET[ExceptionTranslationFilter]
+    ET --> A[AuthorizationFilter]
+    A -->|Đủ quyền| CT[Controller]
+    A -->|Thiếu quyền| E403[CustomAccessDeniedHandler - 403]
+```
+
+## 5.4. JSON lỗi thống nhất
+
+### HTTP 401
+
+```json
+{
+  "timestamp": "2026-07-14T00:00:00Z",
+  "status": 401,
+  "error": "UNAUTHORIZED",
+  "message": "Authentication is required to access this resource",
+  "path": "/api/user/profile"
+}
+```
+
+Khi token hết hạn, trống, sai chữ ký hoặc thiếu subject, `message` phản ánh nguyên nhân tương ứng nhưng không trả token, secret hoặc stack trace.
+
+### HTTP 403
+
+```json
+{
+  "timestamp": "2026-07-14T00:00:00Z",
+  "status": 403,
+  "error": "FORBIDDEN",
+  "message": "You do not have permission to access this resource",
+  "path": "/api/admin/dashboard"
+}
+```
+
+## 5.5. Phân biệt 401 và 403
+
+| Trường hợp | Mã HTTP | Thành phần xử lý |
+|---|---:|---|
+| Không có token tại endpoint được bảo vệ | 401 | `CustomAuthenticationEntryPoint` |
+| Token trống, hết hạn, malformed hoặc sai chữ ký | 401 | `JwtAuthenticationFilter` chuyển sang `AuthenticationEntryPoint` |
+| Token hợp lệ nhưng thiếu role | 403 | `CustomAccessDeniedHandler` |
+| Token hợp lệ và đủ role | Request tiếp tục | Controller |
+
+## 5.6. Vì sao không chỉ dùng `try-catch` trong Filter
+
+Không nên dùng `try-catch` để tự xử lý **phân quyền** trong JWT filter vì:
+
+1. JWT filter chỉ nên làm Authentication; Authorization thuộc `SecurityConfig` và `AuthorizationFilter`.
+2. Hard-code URL/role trong filter làm code khó mở rộng.
+3. Tự ghi JSON ở nhiều nơi gây response không thống nhất.
+4. Bỏ qua `AuthenticationEntryPoint` và `AccessDeniedHandler` là bỏ qua extension point chuẩn của Spring Security.
+5. Khối catch quá rộng có thể bắt nhầm exception từ controller hoặc filter phía sau.
+
+Việc bắt exception vẫn cần thiết quanh bước **parse/validate JWT**, nhưng phạm vi nên hẹp và chỉ chuyển lỗi token sang `AuthenticationEntryPoint`.
+
+## 5.7. Kiểm thử Phần 2
+
+- `JwtServiceTest`: 6 test.
+- `JwtAuthenticationTest`: 11 test.
+
+Các trường hợp chính:
+
+- Endpoint public không cần token.
+- Endpoint bảo vệ thiếu token trả 401.
+- Bearer token trống trả 401.
+- Token sai định dạng, hết hạn hoặc sai chữ ký trả 401.
+- Token thiếu subject trả 401.
+- `USER` truy cập endpoint user thành công.
+- `USER` truy cập endpoint admin trả 403.
+- `ADMIN` truy cập endpoint admin thành công.
+- Response là JSON thống nhất.
+
+## 5.8. Phân tích lỗi/điểm chưa tối ưu của AI và cách khắc phục
+
+Giải pháp tình thế dễ xuất hiện ở vòng đầu là bao toàn bộ filter bằng `try-catch` và tự trả JSON. Sau khi phản biện, logic phân quyền được chuyển về `SecurityConfig`, 401/403 được giao cho handler chuẩn và DTO lỗi được dùng chung.
+
+Hướng cải thiện tiếp theo đối với code hiện tại là đặt `filterChain.doFilter(request, response)` **ngoài** khối bắt lỗi parse JWT. Điều này ngăn một `IllegalArgumentException` phát sinh từ controller phía sau bị hiểu nhầm là token không hợp lệ và bị đổi thành HTTP 401.
+
+Phân tích chi tiết: [`docs/security-analysis.md`](docs/security-analysis.md).
+
+---
+
+# 6. PHẦN 3 – PHÂN TÍCH VÀ THIẾT KẾ HỆ THỐNG
+
+## 6.1. Bối cảnh nghiệp vụ
+
+Hệ thống hỗ trợ:
+
+- Khách hàng cá nhân, khách hàng doanh nghiệp, Teller và Admin.
+- KYC và hạn mức giao dịch theo trạng thái xác minh.
+- Chuyển khoản INTERNAL, NAPAS 247 và SWIFT.
+- Quy tắc miễn/thu phí dựa trên số dư bình quân tháng.
+- Sản phẩm tiết kiệm tích lũy và xử lý rút trước hạn.
+- Phát hiện gian lận dựa trên thiết bị, vị trí, tần suất và giá trị giao dịch.
+- Tạm giữ giao dịch nghi ngờ, thông báo tức thời và audit log.
+
+## 6.2. Tech Stack đề xuất
+
+| Tầng | Công nghệ đề xuất | Vai trò |
+|---|---|---|
+| Web Frontend | React + TypeScript | Web Banking và cổng quản trị |
+| Mobile | Flutter | Ứng dụng iOS/Android dùng chung codebase |
+| Backend | Java 21 + Spring Boot | Nghiệp vụ tài chính, Security, API |
+| Kiến trúc MVP | Modular Monolith | Giảm độ phức tạp vận hành, giữ ranh giới module rõ ràng |
+| Database giao dịch | PostgreSQL | ACID, transaction, locking, constraint và strong consistency |
+| Cache | Redis | Cache, rate limit, session/OTP ngắn hạn nếu cần |
+| Event Streaming | Apache Kafka | Fraud detection, notification, audit/event processing |
+| API Gateway | Spring Cloud Gateway/Kong | Routing, throttling, policy và quan sát lưu lượng |
+| Security | Spring Security, JWT/OAuth2 | Authentication và Authorization |
+| Monitoring | Prometheus + Grafana | Metrics và alerting |
+| Logging | ELK/OpenSearch Stack | Log tập trung và truy vấn sự cố |
+| Tracing | OpenTelemetry | Distributed tracing khi tách service |
+| Container | Docker | Chuẩn hóa môi trường triển khai |
+| Orchestration | Kubernetes ở giai đoạn cần scale | High availability và autoscaling |
+| CI/CD | GitHub Actions/GitLab CI | Build, test, scan và deploy tự động |
+| Secret Management | Vault/KMS/Secret Manager | Bảo vệ khóa JWT và credential |
+
+Tài liệu đầy đủ: [`docs/tech-stack.md`](docs/tech-stack.md).
+
+## 6.3. Nhất quán dữ liệu
+
+### Strong consistency
+
+Các nghiệp vụ phải nằm trong ACID transaction:
+
+- Ghi nợ tài khoản nguồn.
+- Ghi có tài khoản nhận.
+- Ghi ledger/transaction.
+- Kiểm tra hạn mức.
+- Chuyển trạng thái giao dịch quan trọng.
+
+PostgreSQL phù hợp hơn document database cho Core Ledger vì hỗ trợ transaction, constraint, locking và truy vấn quan hệ rõ ràng.
+
+### Eventual consistency
+
+Các tác vụ có thể xử lý bất đồng bộ:
+
+- Push notification, email, SMS.
+- Cập nhật dashboard và báo cáo.
+- Phân tích hành vi dài hạn.
+- Đồng bộ hệ thống phụ trợ không làm thay đổi số dư ngay lập tức.
+
+Để không mất hoặc xử lý trùng sự kiện cần Outbox Pattern, idempotent consumer, retry có backoff và Dead Letter Queue.
+
+## 6.4. Nhận xét phản biện
+
+Tôi đồng ý với PostgreSQL, Redis và Spring Boot cho giai đoạn đầu vì đây là stack phù hợp với dữ liệu tài chính, năng lực đội Java và yêu cầu kiểm thử. Tôi không đồng ý triển khai toàn bộ microservices và Kubernetes ngay từ MVP vì làm tăng chi phí DevOps, distributed transaction và khả năng xảy ra lỗi mạng.
+
+Phương án phù hợp là **Modular Monolith có ranh giới module rõ ràng**, tích hợp Kafka cho các luồng thật sự cần bất đồng bộ. Khi tải tăng, có thể tách Fraud Detection, Notification, Audit và Reporting thành service riêng trước; Core Ledger chỉ tách khi đã có yêu cầu scale và năng lực vận hành tương ứng.
+
+## 6.5. Danh sách 22 Entity cốt lõi
+
+| Nhóm | Entity |
+|---|---|
+| Identity & Access | `users`, `roles`, `user_roles` |
+| Customer | `customers`, `individual_customers`, `business_customers`, `kyc_profiles` |
+| Account & Transfer | `bank_accounts`, `beneficiaries`, `transfers`, `transactions` |
+| Limit & Fee | `transfer_limits`, `transfer_fee_rules`, `balance_snapshots` |
+| Savings | `saving_products`, `saving_deposits` |
+| Device & Login | `devices`, `login_histories` |
+| Fraud & Notification | `fraud_rules`, `fraud_alerts`, `notifications` |
+| Audit | `audit_logs` |
+
+Các quyết định thiết kế chính:
+
+- `customers` là bảng cha; `individual_customers` và `business_customers` là subtype.
+- `transfers` lưu yêu cầu/chuyển trạng thái nghiệp vụ; `transactions` lưu biến động tài khoản.
+- `bank_accounts.version` hỗ trợ optimistic locking.
+- CCCD/giấy tờ KYC cần mã hóa hoặc tokenization; mật khẩu và OTP chỉ lưu hash.
+- `transfer_fee_rules` cần khoảng hiệu lực để không làm mất lịch sử chính sách.
+- `balance_snapshots` hỗ trợ tính số dư bình quân tháng.
+
+Phân tích chi tiết: [`docs/entity-analysis.md`](docs/entity-analysis.md).
+
+## 6.6. ERD
+
+Mã Mermaid: [`docs/erd_code.md`](docs/erd_code.md).
+
+[![ERD Rikkei Digital Bank](docs/image.png)](docs/image.png)
+
+> Ảnh hiện tại trong repository có tên `docs/image.png`. Có thể đổi thành `docs/erd_diagram.png` trước khi nộp để tên file thể hiện rõ nội dung, đồng thời cập nhật lại đường dẫn tại mục này.
+
+## 6.7. Phân tích lỗi/điểm chưa tối ưu của AI và cách khắc phục
+
+Đề xuất kiến trúc ban đầu có xu hướng đưa Microservices, Kafka, Kubernetes và nhiều thành phần phân tán vào ngay từ đầu. Cách tiếp cận này đáp ứng khả năng mở rộng nhưng có nguy cơ over-engineering đối với MVP.
+
+Prompt phản biện yêu cầu AI so sánh Modular Monolith với Microservices, Kafka với RabbitMQ và PostgreSQL với MongoDB. Sau phản biện, phương án được điều chỉnh thành:
+
+- Modular Monolith cho MVP.
+- PostgreSQL làm nguồn dữ liệu giao dịch chính.
+- Redis cho cache/rate limit.
+- Kafka chỉ dành cho các luồng sự kiện có giá trị rõ ràng.
+- Kubernetes triển khai khi tải và số service đủ lớn.
+
+---
+
+# 7. HƯỚNG DẪN CHẠY DỰ ÁN
+
+## 7.1. Yêu cầu môi trường
+
+- JDK 21.
+- Git.
+- Không cần cài Gradle global vì dự án đã có Gradle Wrapper.
+
+Kiểm tra Java:
+
+```powershell
+java -version
+```
+
+## 7.2. Cấu hình JWT secret
+
+Dự án hiện có khóa Base64 mặc định chỉ phục vụ demo. Khi chạy ngoài môi trường học tập, nên đặt biến môi trường riêng:
+
+```powershell
+$env:JWT_SECRET="YOUR_BASE64_32_BYTE_SECRET"
+```
+
+Không commit `.env`, secret production hoặc token thật lên GitHub.
+
+## 7.3. Chạy test
+
+```powershell
 .\gradlew.bat clean test
 ```
 
-### Chỉ số kiểm thử:
-* **Tổng số test:** **58**
-* **Số test PASS:** **58**
-* **Số test FAIL:** **0**
-* **Số test SKIPPED:** **0**
-* **Tỷ lệ thành công:** **100%**
-* **Thời gian chạy test:** ~7.15 giây
+Báo cáo test cục bộ được tạo tại:
 
-### Danh sách các lớp kiểm thử:
-1. `N24Dtcn094NguyenLeVuHackathonAiDe005ApplicationTests` (1 test) - Kiểm tra khởi chạy context Spring Boot.
-2. `FeeStrategyFactoryTest` (7 tests) - Kiểm tra tính đúng đắn của factory chọn thuật toán tính phí.
-3. `TransferServiceTest` (8 tests) - Kiểm tra nghiệp vụ chuyển khoản và OTP.
-4. `TransferValidatorTest` (11 tests) - Kiểm tra hợp lệ dữ liệu giao dịch và số dư tài khoản.
-5. `InternalFeeStrategyTest` (4 tests) - Kiểm tra thuật toán tính phí nội bộ.
-6. `Napas247FeeStrategyTest` (5 tests) - Kiểm tra thuật toán tính phí Napas 247.
-7. `SwiftFeeStrategyTest` (5 tests) - Kiểm tra thuật toán tính phí thanh toán quốc tế Swift.
-8. `JwtServiceTest` (6 tests) - Kiểm tra sinh token, trích xuất claims/roles và phát hiện token hết hạn/sai chữ ký.
-9. `JwtAuthenticationTest` (11 tests) - Integration test kiểm tra phân quyền URL và mã phản hồi JSON 401/403.
+```text
+build/reports/tests/test/index.html
+```
 
----
+## 7.4. Build dự án
 
-## 3. PHÂN TÍCH ROOT CAUSE (LỖI BẢO MẬT BAN ĐẦU)
+```powershell
+.\gradlew.bat clean build
+```
 
-* **Vấn đề:** Ban đầu, `JwtAuthenticationFilter` tự động kiểm tra role `ROLE_ADMIN` dựa trên request URI và ném `AccessDeniedException` trực tiếp từ filter này.
-* **Hiện tượng:** Server trả về HTTP 500 Internal Server Error thay vì HTTP 403 Forbidden dạng JSON.
-* **Nguyên nhân (Root Cause):** 
-  * `JwtAuthenticationFilter` được đặt trước `UsernamePasswordAuthenticationFilter` nên nó đứng trước `ExceptionTranslationFilter` trong chuỗi filter chain.
-  * Khi filter tự ném `AccessDeniedException`, ngoại lệ này xảy ra trước khi `ExceptionTranslationFilter` được kích hoạt, dẫn đến việc ngoại lệ không được bắt và trôi tự do về phía servlet container, gây ra lỗi HTTP 500.
-* **Giải pháp kiến trúc đã triển khai:**
-  * Di chuyển logic kiểm tra quyền (Authorization) về cấu hình tập trung trong [SecurityConfig](file:///c:/Users/ASUS/Downloads/N24DTCN094_NguyenLeVu_Hackathon_AI_DE_005/src/main/java/com/rikkei/hackathon/security/config/SecurityConfig.java) bằng `.requestMatchers().hasRole()`.
-  * `JwtAuthenticationFilter` chỉ thực hiện xác thực (Authentication) và trích xuất thông tin người dùng nạp vào `SecurityContext`.
-  * Xử lý lỗi 401 tập trung qua `CustomAuthenticationEntryPoint` và lỗi 403 qua `CustomAccessDeniedHandler`.
-  * Định dạng thông tin phản hồi JSON đồng nhất qua `ErrorResponse`.
+## 7.5. Khởi động ứng dụng
 
-> Xem phân tích chi tiết tại: [security-analysis.md](file:///c:/Users/ASUS/Downloads/N24DTCN094_NguyenLeVu_Hackathon_AI_DE_005/docs/security-analysis.md)
+```powershell
+.\gradlew.bat bootRun
+```
 
 ---
 
-## 4. CHUỖI PROMPT (PROMPT CHAIN) ĐÃ SỬ DỤNG
+# 8. KẾT QUẢ BUILD VÀ KIỂM THỬ
 
-Để thực hiện bài thi này, thí sinh áp dụng chuỗi prompt sau theo thiết kế hệ thống tuần tự:
+Kết quả được ghi nhận trong bộ test result đi kèm dự án:
+
+| Chỉ số | Kết quả |
+|---|---:|
+| Tổng số test | **58** |
+| Passed | **58** |
+| Failed | **0** |
+| Errors | **0** |
+| Skipped | **0** |
+| Tỷ lệ pass | **100%** |
+
+## 8.1. Phân bố test
+
+| Test class | Số test | Nội dung |
+|---|---:|---|
+| `N24Dtcn094NguyenLeVuHackathonAiDe005ApplicationTests` | 1 | Khởi tạo Spring context |
+| `FeeStrategyFactoryTest` | 7 | Đăng ký và lựa chọn strategy |
+| `TransferServiceTest` | 8 | Điều phối chuyển khoản, OTP, Core Banking |
+| `TransferValidatorTest` | 11 | Null, amount, account và số dư |
+| `InternalFeeStrategyTest` | 4 | Phí nội bộ |
+| `Napas247FeeStrategyTest` | 5 | Hai ngưỡng phí NAPAS |
+| `SwiftFeeStrategyTest` | 5 | Phí tỷ lệ và phí cố định |
+| `JwtServiceTest` | 6 | Sinh/parse JWT và lỗi token |
+| `JwtAuthenticationTest` | 11 | Integration test 401/403 và role |
+| **Tổng** | **58** | **58 passed** |
 
 ---
-PROMPT 1 — KIỂM TRA DỰ ÁN VÀ LẬP KẾ HOẠCH
+
+# 9. CẤU TRÚC REPOSITORY
+
+```text
+N24DTCN094_NguyenLeVu_Hackathon_AI_DE_005/
+├── src/
+│   ├── main/
+│   │   ├── java/com/rikkei/hackathon/
+│   │   │   ├── refactoring/
+│   │   │   │   ├── exception/
+│   │   │   │   ├── factory/
+│   │   │   │   ├── model/
+│   │   │   │   ├── service/
+│   │   │   │   └── strategy/
+│   │   │   └── security/
+│   │   │       ├── config/
+│   │   │       ├── controller/
+│   │   │       ├── dto/
+│   │   │       ├── filter/
+│   │   │       ├── handler/
+│   │   │       └── service/
+│   │   └── resources/application.properties
+│   └── test/java/com/rikkei/hackathon/
+│       ├── refactoring/
+│       └── security/
+├── docs/
+│   ├── security-analysis.md
+│   ├── tech-stack.md
+│   ├── entity-analysis.md
+│   ├── erd_code.md
+│   ├── image.png
+│   └── AI_WORKLOG.md
+├── gradle/wrapper/
+├── build.gradle
+├── settings.gradle
+├── gradlew
+├── gradlew.bat
+├── .gitignore
+└── README.md
+```
+
+## 9.1. Các file/thư mục không nên commit
+
+- `.gradle/`
+- `build/`
+- `bin/`
+- `.idea/`
+- `*.iml`
+- `*.class`
+- `*.log`
+- `.env`
+- File chứa secret thật
+
+---
+
+# 10. PROMPT CHAIN ĐÃ SỬ DỤNG
+
+Chuỗi prompt được chia thành nhiều vòng phân tích, triển khai, kiểm thử và phản biện để đáp ứng yêu cầu không sử dụng một prompt duy nhất cho toàn bộ bài.
+
+```mermaid
+graph LR
+    P1[Kiểm tra dự án] --> P2[Phân tích TransferService]
+    P2 --> P3[Triển khai Phần 1]
+    P3 --> P4[Review và test Phần 1]
+    P4 --> P5[Root Cause Security]
+    P5 --> P6[Triển khai Security]
+    P6 --> P7[Test Security]
+    P7 --> P8[Tech Stack]
+    P8 --> P9[Phản biện]
+    P9 --> P10[Entity]
+    P10 --> P11[ERD]
+    P11 --> P12[README]
+    P12 --> P13[Checklist]
+    P13 --> P14[Sửa lỗi]
+    P14 --> P15[Chuẩn bị GitHub]
+```
+
+<details>
+<summary><strong>Prompt 1 — KIỂM TRA DỰ ÁN VÀ LẬP KẾ HOẠCH</strong></summary>
+
+```text
 Bạn là Senior Java/Spring Boot Developer và Software Architect, có kinh nghiệm về Clean Code, SOLID, Design Pattern, Spring Security và thiết kế hệ thống ngân hàng.
 
 Hãy kiểm tra toàn bộ dự án hiện tại:
@@ -99,7 +629,14 @@ Cuối cùng báo cáo:
 3. Danh sách file dự kiến tạo.
 4. Danh sách file dự kiến sửa.
 5. Thứ tự triển khai đề xuất.
-PROMPT 2 — PHÂN TÍCH TransferService
+```
+
+</details>
+
+<details>
+<summary><strong>Prompt 2 — PHÂN TÍCH TransferService</strong></summary>
+
+```text
 Dựa trên kết quả kiểm tra dự án, hãy phân tích đoạn code TransferService ban đầu sau:
 
 public class TransferService {
@@ -172,7 +709,14 @@ public class TransferService {
 
 Giải thích rõ trách nhiệm của từng class và luồng xử lý chuyển khoản sau khi refactor.
 Không sửa source code trong bước này.
-PROMPT 3 — TRIỂN KHAI PHẦN 1
+```
+
+</details>
+
+<details>
+<summary><strong>Prompt 3 — TRIỂN KHAI PHẦN 1</strong></summary>
+
+```text
 Bây giờ hãy triển khai Phần 1 dựa trên kiến trúc đã phân tích.
 
 Yêu cầu bắt buộc:
@@ -221,7 +765,14 @@ Sau khi tạo code:
 - Giải thích luồng xử lý.
 - Giải thích cách thêm một loại phí mới mà không sửa TransferService.
 - Chưa thực hiện Phần 2.
-PROMPT 4 — VIẾT TEST VÀ PHÁT HIỆN LỖI AI Ở PHẦN 1
+```
+
+</details>
+
+<details>
+<summary><strong>Prompt 4 — VIẾT TEST VÀ PHÁT HIỆN LỖI AI Ở PHẦN 1</strong></summary>
+
+```text
 Hãy review toàn bộ code Phần 1 vừa tạo như một Senior Reviewer.
 
 Thực hiện:
@@ -269,7 +820,14 @@ Cuối cùng báo cáo:
 2. Cách đã khắc phục.
 3. Các test đã viết.
 4. Kết quả build và test.
-PROMPT 5 — PHÂN TÍCH ROOT CAUSE PHẦN 2
+```
+
+</details>
+
+<details>
+<summary><strong>Prompt 5 — PHÂN TÍCH ROOT CAUSE PHẦN 2</strong></summary>
+
+```text
 Hãy phân tích lỗi Spring Security sau nhưng chưa sửa code ngay.
 
 JwtAuthenticationFilter đang ném:
@@ -316,7 +874,14 @@ Hãy điều tra luồng xử lý của Spring Security và trình bày:
 - Không tự phân quyền URL thủ công trong JWT filter nếu có thể dùng authorizeHttpRequests.
 
 Chưa sửa code trong bước này.
-PROMPT 6 — TRIỂN KHAI PHẦN 2
+```
+
+</details>
+
+<details>
+<summary><strong>Prompt 6 — TRIỂN KHAI PHẦN 2</strong></summary>
+
+```text
 Dựa trên kết quả Root Cause Analysis, hãy triển khai sửa lỗi Phần 2.
 
 Yêu cầu:
@@ -373,7 +938,14 @@ Sau khi sửa:
 - Liệt kê các file đã tạo và sửa.
 - Giải thích luồng request không đăng nhập, đăng nhập thiếu quyền và đăng nhập đủ quyền.
 - Giải thích tại sao giải pháp tốt hơn try-catch trực tiếp trong Filter.
-PROMPT 7 — TEST PHẦN 2 VÀ SỬA LỖI
+```
+
+</details>
+
+<details>
+<summary><strong>Prompt 7 — TEST PHẦN 2 VÀ SỬA LỖI</strong></summary>
+
+```text
 Hãy kiểm tra và viết test cho Phần 2.
 
 Các trường hợp bắt buộc:
@@ -427,15 +999,27 @@ Cuối cùng báo cáo:
 4. Những lỗi phát hiện.
 5. Cách khắc phục.
 6. Kết quả cuối cùng.
-PROMPT 8 — ĐỀ XUẤT TECH STACK PHẦN 3
+```
 
-Thay phần [MÔ TẢ NGHIỆP VỤ KHÁCH HÀNG] bằng nội dung nghiệp vụ đầy đủ của Phần 3 trong đề.
+</details>
 
+<details>
+<summary><strong>Prompt 8 — ĐỀ XUẤT TECH STACK PHẦN 3</strong></summary>
+
+```text
 Bạn là Solution Architect chuyên thiết kế hệ thống tài chính và ngân hàng.
 
 Đây là yêu cầu nghiệp vụ của khách hàng:
 
-[MÔ TẢ NGHIỆP VỤ KHÁCH HÀNG]
+Khách hàng yêu cầu xây dựng Rikkei Digital Bank với các nghiệp vụ chính:
+
+- Quản lý khách hàng cá nhân, khách hàng doanh nghiệp, giao dịch viên và quản trị viên.
+- Áp dụng hạn mức giao dịch theo trạng thái KYC: khách hàng chưa KYC tối đa 2.000.000 VND/ngày; khách hàng đã KYC tối đa 500.000.000 VND/ngày.
+- Hỗ trợ chuyển khoản INTERNAL, NAPAS_247 và SWIFT.
+- Miễn phí chuyển khoản khi số dư bình quân tháng từ 10.000.000 VND; nếu không đạt thì áp dụng quy tắc phí theo từng loại giao dịch.
+- Cung cấp sản phẩm tiết kiệm tích lũy: kỳ hạn 1 tháng lãi suất 3,0%/năm; kỳ hạn 6 tháng lãi suất 5,0%/năm; rút trước hạn hưởng 0,1%/năm.
+- Phân tích rủi ro và phát hiện gian lận theo thời gian thực dựa trên thiết bị, vị trí đăng nhập, tần suất và giá trị giao dịch.
+- Có khả năng tạm giữ giao dịch đáng ngờ, gửi thông báo tức thời, lưu audit log và bảo đảm tính nhất quán dữ liệu tài chính.
 
 Hãy đề xuất Tech Stack phù hợp, tập trung vào:
 
@@ -498,7 +1082,14 @@ Cuối cùng đưa ra:
 3. Lý do thuyết phục khách hàng.
 4. Rủi ro.
 5. Nhận xét phản biện: phần nào nên đồng ý, phần nào cần điều chỉnh để không over-engineering.
-PROMPT 9 — PHẢN BIỆN TECH STACK
+```
+
+</details>
+
+<details>
+<summary><strong>Prompt 9 — PHẢN BIỆN TECH STACK</strong></summary>
+
+```text
 Hãy đóng vai kiến trúc sư phản biện độc lập và review đề xuất Tech Stack vừa đưa ra.
 
 Kiểm tra:
@@ -524,7 +1115,14 @@ Sau đó viết phần nhận xét cá nhân theo ngôi “Tôi”:
 - Phương án điều chỉnh phù hợp và thực tế hơn.
 
 Nội dung phải đủ học thuật nhưng dễ hiểu và có thể chép vào README.md.
-PROMPT 10 — PHÂN TÍCH ENTITY
+```
+
+</details>
+
+<details>
+<summary><strong>Prompt 10 — PHÂN TÍCH ENTITY</strong></summary>
+
+```text
 Dựa trên nghiệp vụ khách hàng và Tech Stack đã thống nhất, hãy phân tích các Entity cốt lõi của hệ thống.
 
 Không tạo ERD ngay trong bước này.
@@ -578,7 +1176,14 @@ Sau đó:
 - Chỉ ra dữ liệu nào có thể eventual consistency.
 - Chỉ ra những thuộc tính không nên lưu trực tiếp.
 - Chốt danh sách Entity cuối cùng để chuyển sang thiết kế ERD.
-PROMPT 11 — TẠO ERD
+```
+
+</details>
+
+<details>
+<summary><strong>Prompt 11 — TẠO ERD</strong></summary>
+
+```text
 Dựa trên danh sách Entity đã chốt, hãy tạo mã ERD bằng Mermaid erDiagram.
 
 Yêu cầu:
@@ -612,7 +1217,14 @@ Cuối cùng cung cấp:
 2. Danh sách Entity.
 3. Giải thích quan hệ.
 4. Vị trí file hình ERD.
-PROMPT 12 — HOÀN THIỆN README.md
+```
+
+</details>
+
+<details>
+<summary><strong>Prompt 12 — HOÀN THIỆN README.md</strong></summary>
+
+```text
 Hãy hoàn thiện README.md thành báo cáo nộp bài Hackathon AI Đề 005.
 
 Thông tin sinh viên:
@@ -687,7 +1299,14 @@ Yêu cầu nội dung:
 - Chèn ERD bằng đường dẫn tương đối.
 - Viết tiếng Việt rõ ràng, học thuật và dễ đọc.
 - Không xóa nội dung README có giá trị đang tồn tại; hãy hợp nhất và chuẩn hóa.
-PROMPT 13 — KIỂM TRA CẤU TRÚC NỘP BÀI
+```
+
+</details>
+
+<details>
+<summary><strong>Prompt 13 — KIỂM TRA CẤU TRÚC NỘP BÀI</strong></summary>
+
+```text
 Hãy kiểm tra toàn bộ repository theo yêu cầu nộp bài.
 
 Cấu trúc tối thiểu cần có:
@@ -746,7 +1365,14 @@ Chưa chỉnh sửa gì ở bước này. Hãy trả về checklist:
 - Cảnh báo.
 - File và dòng liên quan.
 - Cách khắc phục đề xuất.
-PROMPT 14 — SỬA TOÀN BỘ LỖI CÒN LẠI
+```
+
+</details>
+
+<details>
+<summary><strong>Prompt 14 — SỬA TOÀN BỘ LỖI CÒN LẠI</strong></summary>
+
+```text
 Dựa trên checklist kiểm tra cuối cùng, hãy sửa toàn bộ mục FAIL và các cảnh báo quan trọng.
 
 Nguyên tắc:
@@ -786,7 +1412,14 @@ Cuối cùng báo cáo:
 - Test pass/fail.
 - Kết quả build.
 - Những hạn chế còn lại.
-PROMPT 15 — CHUẨN BỊ ĐẨY GITHUB
+```
+
+</details>
+
+<details>
+<summary><strong>Prompt 15 — CHUẨN BỊ ĐẨY GITHUB</strong></summary>
+
+```text
 Hãy chuẩn bị repository để đẩy lên GitHub nhưng không tự đăng nhập hoặc tự push nếu chưa được cấp quyền.
 
 Kiểm tra tên repository:
@@ -824,18 +1457,40 @@ Cuối cùng tạo checklist nộp bài:
 - Build thành công.
 - Test thành công.
 - Link GitHub sẵn sàng nộp.
+```
 
-### Chi tiết các bước trong chuỗi prompt:
-1. **Bước 1 (Phát hiện & sửa lỗi biên dịch):** Đọc file cấu hình Gradle và source code, phát hiện ra Jackson 3 (`tools.jackson.core` thay cho `com.fasterxml.jackson.databind`) đang được Spring Boot 4.1.0 ánh xạ trên classpath. Sửa import tương ứng để biên dịch thành công.
-2. **Bước 2 (Chỉnh sửa Filter bảo mật):** Cấu hình lại filter để bắt `AuthenticationException` từ các hàm con và chuyển tiếp về `AuthenticationEntryPoint`, ngăn chặn lỗi HTTP 500 do lỗi runtime không mong muốn.
-3. **Bước 3 (Thiết lập Unit & Integration Test):** Viết bộ 17 test cases mới độc lập kiểm tra tất cả các tình huống: public, valid token USER/ADMIN, invalid token, empty token, expired token, missing subject token và kiểm thử các tính năng phân quyền cụ thể của MockMvc.
-4. **Bước 4 (Phân tích Kiến trúc):** Đánh giá lựa chọn Modular Monolith cho MVP, phản biện việc lạm dụng Microservices, so sánh Kafka vs RabbitMQ, PostgreSQL vs MongoDB, và phân tích các yêu cầu về tính nhất quán mạnh mẽ (Strong Consistency) trong tài chính.
-5. **Bước 5 (Thiết kế Cơ sở dữ liệu):** Thiết lập Entity Analysis chi tiết cho 22 bảng dữ liệu cốt lõi, bảo mật dữ liệu nhạy cảm (CCCD, OTP), và vẽ ERD chuẩn hóa bằng công cụ Mermaid.
+</details>
 
 ---
 
-## 5. CẤU TRÚC THƯ MỤC TÀI LIỆU
-* Phân tích Root Cause bảo mật: [security-analysis.md](file:///c:/Users/ASUS/Downloads/N24DTCN094_NguyenLeVu_Hackathon_AI_DE_005/docs/security-analysis.md)
-* Phân tích công nghệ & kiến trúc: [tech-stack.md](file:///c:/Users/ASUS/Downloads/N24DTCN094_NguyenLeVu_Hackathon_AI_DE_005/docs/tech-stack.md)
-* Phân tích các bảng thực thể cơ sở dữ liệu: [entity-analysis.md](file:///c:/Users/ASUS/Downloads/N24DTCN094_NguyenLeVu_Hackathon_AI_DE_005/docs/entity-analysis.md)
-* Thiết kế mã ERD Mermaid: [erd_code.md](file:///c:/Users/ASUS/Downloads/N24DTCN094_NguyenLeVu_Hackathon_AI_DE_005/docs/erd_code.md)
+# 11. TÀI LIỆU CHI TIẾT
+
+- [Phân tích Root Cause và Spring Security](docs/security-analysis.md)
+- [Đề xuất Tech Stack và phản biện kiến trúc](docs/tech-stack.md)
+- [Phân tích 22 Entity](docs/entity-analysis.md)
+- [Mã Mermaid ERD](docs/erd_code.md)
+- [Ảnh ERD](docs/image.png)
+- [SecurityConfig](src/main/java/com/rikkei/hackathon/security/config/SecurityConfig.java)
+- [JwtAuthenticationFilter](src/main/java/com/rikkei/hackathon/security/filter/JwtAuthenticationFilter.java)
+- [TransferService](src/main/java/com/rikkei/hackathon/refactoring/service/TransferService.java)
+
+---
+
+# 12. HƯỚNG CẢI TIẾN
+
+- Thu hẹp `try-catch` trong `JwtAuthenticationFilter` để không bắt exception từ downstream chain.
+- Xóa secret mặc định khỏi cấu hình production; cung cấp secret qua Vault/KMS hoặc biến môi trường.
+- Bổ sung implementation thật cho `OtpService` và `CoreBankingService`; hiện test sử dụng mock.
+- Thêm persistence, transaction boundary và cơ chế locking cho module chuyển khoản.
+- Áp dụng Outbox Pattern và idempotency cho đồng bộ Core Banking.
+- Bổ sung API exception handler cho các custom exception nghiệp vụ.
+- Tạo test đồng thời để kiểm tra race condition trên cùng tài khoản.
+- Đổi `docs/image.png` thành `docs/erd_diagram.png` và lưu Mermaid nguồn thành `docs/erd_diagram.mmd` nếu giảng viên yêu cầu đúng tên file mẫu.
+
+---
+
+# 13. KẾT LUẬN
+
+Bài làm đã tái cấu trúc logic chuyển khoản theo Strategy Pattern, tách validation và các hệ thống phụ trợ, sử dụng `BigDecimal` cho tiền tệ, đồng thời sửa luồng Spring Security để phân biệt đúng HTTP 401 và 403 với JSON thống nhất. Phần kiến trúc lựa chọn Modular Monolith cho MVP, PostgreSQL cho dữ liệu tài chính và event-driven cho các tác vụ phù hợp. Bộ test hiện có gồm **58 test và đều pass**.
+
+Dự án cũng ghi lại đầy đủ Prompt Chain, các vòng phản biện AI và những giới hạn cần xử lý nếu phát triển từ bản demo sang hệ thống ngân hàng production.
